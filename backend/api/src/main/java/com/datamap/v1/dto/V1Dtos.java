@@ -304,8 +304,19 @@ public final class V1Dtos {
         String recipientType,
         String purposeText,
         List<String> neededFields,
-        String thresholdPreset
-    ) {}
+        String thresholdPreset,
+        String scopeDepartment
+    ) {
+        public PurposeRequest(
+            String fileId,
+            String recipientType,
+            String purposeText,
+            List<String> neededFields,
+            String thresholdPreset
+        ) {
+            this(fileId, recipientType, purposeText, neededFields, thresholdPreset, null);
+        }
+    }
 
     @JsonNaming(PropertyNamingStrategies.SnakeCaseStrategy.class)
     @JsonInclude(JsonInclude.Include.ALWAYS)

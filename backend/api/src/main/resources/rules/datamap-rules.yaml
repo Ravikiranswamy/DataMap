@@ -36,6 +36,23 @@ quasi_identifier_hints:
   - amount_inr
   - dob
   - pincode
+  - designation
+  - role
+  - grade
+  - office_city
+  - location
+  - work_city
+  - city
+  - join_year
+  - joining_date
+  - salary_inr
+  - ctc_inr
+  - bonus_inr
+  - claim_inr
+  - benefit_plan
+  - age
+  - age_band
+  - marital_status
 
 non_quasi_identifier_traps:
   - application_no
@@ -45,3 +62,7 @@ non_quasi_identifier_traps:
   - company
   - package_lpa
   - offer_date
+  - payslip_ref
+  - payslip_no
+  - tx_ref
+  - ticket_id

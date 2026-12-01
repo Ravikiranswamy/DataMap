@@ -110,6 +110,8 @@ export default function DataMapApp() {
   const [preset, setPreset] = useState('research_body')
   const [purposeText, setPurposeText] = useState('Scholarship amount distribution by department for research review.')
   const [needed, setNeeded] = useState<string[]>(['department', 'scheme', 'amount_inr'])
+  const [scopeDept, setScopeDept] = useState('')
+  const [deptOptions, setDeptOptions] = useState<string[]>([])
   const [transforms, setTransforms] = useState<Transform[]>([])
   const [edited, setEdited] = useState(false)
   const [notice, setNotice] = useState('')
@@ -258,12 +260,54 @@ export default function DataMapApp() {
 
   const updateExpiry = () => setExpires(Date.now() + (config?.limits.session_ttl_minutes || 30) * 60_000)
 
+  const refreshDeptOptions = useCallback(
+    async (sessionId: string, fileId: string, curFiles: FileSummary[], cfg: AppConfig | null) => {
+      if (!sessionId || cfg?.show_quasi_identifier_values === false) {
+        setDeptOptions([])
+        return
+      }
+      const f = curFiles.find((item) => item.file_id === fileId) || curFiles[0]
+      if (!f) {
+        setDeptOptions([])
+        return
+      }
+      const deptIdx = f.columns.findIndex((c) => {
+        const norm = c.name.trim().toLowerCase()
+        return norm === 'department' || norm === 'dept'
+      })
+      if (deptIdx < 0) {
+        setDeptOptions([])
+        return
+      }
+      try {
+        const pv = await api.previewFile(sessionId, f.file_id, 30)
+        if (pv.columns[deptIdx]?.display !== 'plain') {
+          setDeptOptions([])
+          return
+        }
+        const vals = Array.from(
+          new Set(
+            pv.rows
+              .map((row) => (row.cells[deptIdx] || '').trim())
+              .filter(Boolean),
+          ),
+        ).sort()
+        setDeptOptions(vals)
+      } catch {
+        setDeptOptions([])
+      }
+    },
+    [],
+  )
+
   const handleSelectActiveFile = (fileId: string) => {
     setActiveFile(fileId)
+    setScopeDept('')
     syncDefaultNeededFields(fileId, files, scan, link)
+    if (link) void refreshDeptOptions(sid, fileId, files, config)
   }
 
-  const loadDemo = async () => {
+  const loadDemo = async (domain: 'college' | 'hr' = 'college') => {
     if (!sid) return
     if ((scan || link || purpose || exp || files.length > 0) && !window.confirm('Load the 3 synthetic benchmark datasets into this session (clearing existing files/analysis)?')) {
       return
@@ -274,9 +318,9 @@ export default function DataMapApp() {
         const next = await api.createSession()
         sessionStorage.setItem('datamap_session_id', next.session_id)
         setSid(next.session_id)
-        return api.loadDemo(next.session_id)
+        return api.loadDemo(next.session_id, domain)
       }
-      return api.loadDemo(sid)
+      return api.loadDemo(sid, domain)
     })
     if (r) {
       setFiles(r.files)
@@ -285,9 +329,20 @@ export default function DataMapApp() {
       setPurpose(null)
       setExp(null)
       setReceipt(null)
+      setScopeDept('')
+      setDeptOptions([])
+      setPurposeText(
+        domain === 'hr'
+          ? 'Departmental headcount and compensation bands for internal workforce planning.'
+          : 'Scholarship amount distribution by department for research review.',
+      )
       setStage(1)
       updateExpiry()
-      setNotice('Three synthetic benchmark datasets (admissions, scholarships, placements) loaded. No real personal data used.')
+      setNotice(
+        domain === 'hr'
+          ? 'Three synthetic Company HR datasets (employees, payroll, benefits) loaded. No real employee data used.'
+          : 'Three synthetic benchmark datasets (admissions, scholarships, placements) loaded. No real personal data used.',
+      )
     }
   }
 
@@ -344,9 +399,14 @@ export default function DataMapApp() {
     if (r) {
       setLink(r)
       setStage(2)
-      const preferred = files.find((f) => f.name.includes('scholarships'))?.file_id || files[0]?.file_id || 'f1'
+      const preferred =
+        files.find((f) => f.name.includes('scholarships') || f.name.includes('payroll'))?.file_id ||
+        files[0]?.file_id ||
+        'f1'
       setActiveFile(preferred)
+      setScopeDept('')
       syncDefaultNeededFields(preferred, files, scan, r)
+      void refreshDeptOptions(sid, preferred, files, config)
       updateExpiry()
     }
   }
@@ -356,6 +416,7 @@ export default function DataMapApp() {
       setErrorMsg('Choose at least one field to include.')
       return
     }
+    const trimmedScope = recipient === 'internal' ? scopeDept.trim() : ''
     const r = await run(() =>
       api.setPurpose(sid, {
         file_id: activeFile,
@@ -363,6 +424,7 @@ export default function DataMapApp() {
         purpose_text: purposeText,
         needed_fields: needed,
         threshold_preset: preset,
+        ...(trimmedScope ? { scope_department: trimmedScope } : {}),
       }),
     )
     if (r) {
@@ -442,10 +504,18 @@ export default function DataMapApp() {
       const r = await run(() => api.link(sid))
       if (r) {
         setLink(r)
-        const preferred = files.find((f) => f.name.includes('scholarships'))?.file_id || files[0]?.file_id || 'f1'
+        const preferred =
+          files.find((f) => f.name.includes('scholarships') || f.name.includes('payroll'))?.file_id ||
+          files[0]?.file_id ||
+          'f1'
         setActiveFile(preferred)
+        setScopeDept('')
         syncDefaultNeededFields(preferred, files, scan, r)
+        void refreshDeptOptions(sid, preferred, files, config)
       }
+    }
+    if (index === 3 && sid && link) {
+      void refreshDeptOptions(sid, activeFile, files, config)
     }
     if (index === 5 && sid && !exp) {
       const list = await run(() => api.listExports(sid))
@@ -723,10 +793,10 @@ export default function DataMapApp() {
                     </div>
                     <div className="eyebrow">QUICK START</div>
                     <h3>Explore with benchmark data</h3>
-                    <p>Upload the three synthetic university datasets directly into the session. Zero real student information.</p>
-                    <button className="button button-secondary full" onClick={loadDemo} disabled={busy || !sid}>
+                    <p>Upload three synthetic datasets directly into the session — university or Company HR. Zero real personal information.</p>
+                    <button className="button button-secondary full" onClick={() => loadDemo('college')} disabled={busy || !sid}>
                       <Play size={15} />
-                      Load benchmark demo
+                      Load College benchmark
                     </button>
                     <div className="demo-contents">
                       <span>
@@ -740,6 +810,29 @@ export default function DataMapApp() {
                       <span>
                         <Check size={13} />
                         Placements (120)
+                      </span>
+                    </div>
+                    <button
+                      className="button button-secondary full"
+                      style={{ marginTop: '0.65rem' }}
+                      onClick={() => loadDemo('hr')}
+                      disabled={busy || !sid}
+                    >
+                      <Play size={15} />
+                      Load Company HR demo
+                    </button>
+                    <div className="demo-contents">
+                      <span>
+                        <Check size={13} />
+                        Employees (360)
+                      </span>
+                      <span>
+                        <Check size={13} />
+                        Payroll (220)
+                      </span>
+                      <span>
+                        <Check size={13} />
+                        Benefits (150)
                       </span>
                     </div>
                   </div>
@@ -798,6 +891,9 @@ export default function DataMapApp() {
                 setPurposeText={setPurposeText}
                 needed={needed}
                 setNeeded={setNeeded}
+                scopeDept={scopeDept}
+                setScopeDept={setScopeDept}
+                deptOptions={deptOptions}
                 busy={busy}
                 onSubmit={purposeNow}
               />
@@ -1525,6 +1621,9 @@ function PurposeScreen({
   setPurposeText,
   needed,
   setNeeded,
+  scopeDept,
+  setScopeDept,
+  deptOptions,
   busy,
   onSubmit,
 }: {
@@ -1540,10 +1639,19 @@ function PurposeScreen({
   setPurposeText: (v: string) => void
   needed: string[]
   setNeeded: (v: string[]) => void
+  scopeDept: string
+  setScopeDept: (v: string) => void
+  deptOptions: string[]
   busy: boolean
   onSubmit: () => void
 }) {
   const active = files.find((f) => f.file_id === activeFile) || files[0]
+  const hasDeptCol = Boolean(
+    active?.columns.some((c) => {
+      const n = c.name.trim().toLowerCase()
+      return n === 'department' || n === 'dept'
+    }),
+  )
   return (
     <div className="purpose-layout">
       <div className="card form-card">
@@ -1569,8 +1677,10 @@ function PurposeScreen({
           <select
             value={recipient}
             onChange={(e) => {
-              setRecipient(e.target.value)
-              const next = config?.recipient_types.find((r) => r.id === e.target.value)
+              const nextRec = e.target.value
+              setRecipient(nextRec)
+              if (nextRec !== 'internal') setScopeDept('')
+              const next = config?.recipient_types.find((r) => r.id === nextRec)
               if (next) setPreset(next.preset)
             }}
           >
@@ -1581,6 +1691,30 @@ function PurposeScreen({
             ))}
           </select>
         </label>
+        {recipient === 'internal' && hasDeptCol && (
+          <label className="field-label">
+            Scope to department (optional isolation)
+            {deptOptions.length > 0 ? (
+              <select value={scopeDept} onChange={(e) => setScopeDept(e.target.value)}>
+                <option value="">All departments (unscoped — warns on cross-department exposure)</option>
+                {deptOptions.map((d) => (
+                  <option key={d} value={d}>
+                    {d}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <input
+                value={scopeDept}
+                onChange={(e) => setScopeDept(e.target.value)}
+                placeholder="Leave blank for all departments, or enter e.g. Engineering"
+              />
+            )}
+            <span className="field-hint">
+              Excludes records belonging to other departments&apos; staff before verification and export.
+            </span>
+          </label>
+        )}
         <label className="field-label">
           Purpose description
           <textarea
@@ -1834,6 +1968,8 @@ function ApplyScreen({
           </div>
           <div className="transform-list">
             {transforms.map((t, i) => {
+              const colFinding = scan?.findings.find((item) => item.file_id === purpose.file_id && item.column === t.column)
+              const isOutlierPii = colFinding?.label === 'outlier_pii'
               const restricted = isBlockingColumn(t.column, scan, link, purpose.file_id)
               const allowedOps = restricted ? (['drop', 'mask'] as TransformOp[]) : ops
               return (
@@ -1844,7 +1980,13 @@ function ApplyScreen({
                     </span>
                     <div>
                       <strong>{t.column}</strong>
-                      <small>{restricted ? 'Identifier / linking field (drop or mask)' : humanize(t.reason || 'recommended')}</small>
+                      <small>
+                        {isOutlierPii
+                          ? 'Outlier personal data — mask hides leaked rows and keeps clean values'
+                          : restricted
+                            ? 'Identifier / linking field (drop or mask)'
+                            : humanize(t.reason || 'recommended')}
+                      </small>
                     </div>
                   </div>
                   <span className="recommend-tag">{edited ? 'Plan' : 'Suggested'}</span>
@@ -1858,7 +2000,7 @@ function ApplyScreen({
                   >
                     {allowedOps.map((op) => (
                       <option value={op} key={op}>
-                        {humanize(op)}
+                        {isOutlierPii && op === 'mask' ? 'Mask leaked rows (keep clean values)' : humanize(op)}
                       </option>
                     ))}
                   </select>

@@ -134,10 +134,43 @@ public class V1ReleaseService {
         V1LinkageAndRiskEngine.TableSpec tableSpec = new V1LinkageAndRiskEngine.TableSpec(
             file.getFileId(), file.getHeaders(), file.getRows(), file.getRowRefs()
         );
+        String trimmedScopeDept = (req.scopeDepartment() == null || req.scopeDepartment().isBlank())
+            ? null
+            : req.scopeDepartment().trim();
+        if (trimmedScopeDept != null) {
+            if (minimizerEngine.containsPersonalDataInPurpose(trimmedScopeDept)) {
+                throw new V1ApiException(
+                    V1ErrorCode.PURPOSE_INVALID,
+                    "scope_department must not contain personal identifiers.",
+                    Map.of("field", "scope_department", "reason", "PERSONAL_DATA_IN_PURPOSE")
+                );
+            }
+            tableSpec = applyDepartmentScope(tableSpec, trimmedScopeDept);
+        }
 
         V1MinimizerAndVerifierEngine.PurposeProposal proposal = minimizerEngine.propose(
             tableSpec, fileFindings, joinKeyCols, qiCols, req.neededFields(), preset.k()
         );
+
+        List<V1Dtos.IssueItem> issueItems = new ArrayList<>(
+            proposal.issues().stream()
+                .map(i -> new V1Dtos.IssueItem(i.check(), i.severity(), i.column(), i.detail()))
+                .toList()
+        );
+        if ("internal".equals(req.recipientType()) && trimmedScopeDept == null) {
+            String deptCol = findDepartmentColumn(file.getHeaders());
+            if (deptCol != null) {
+                int distinctDepts = countDistinctColumnValues(file.getHeaders(), file.getRows(), deptCol);
+                if (distinctDepts > 1) {
+                    issueItems.add(new V1Dtos.IssueItem(
+                        "CROSS_DEPARTMENT_EXPOSURE",
+                        "warning",
+                        deptCol,
+                        "Dataset spans " + distinctDepts + " departments; unscoped internal exports allow staff from one department to view records from other departments unless scoped."
+                    ));
+                }
+            }
+        }
 
         V1Dtos.PurposeResponse response = new V1Dtos.PurposeResponse(
             SessionState.PURPOSE_SET.name(),
@@ -145,7 +178,7 @@ public class V1ReleaseService {
             preset.id(),
             preset.k(),
             proposal.verdict(),
-            proposal.issues().stream().map(i -> new V1Dtos.IssueItem(i.check(), i.severity(), i.column(), i.detail())).toList(),
+            List.copyOf(issueItems),
             proposal.proposedTransforms().stream()
                 .map(t -> new V1Dtos.TransformPlanItem(t.column(), t.op(), t.params() == null ? Map.of() : t.params(), t.reason()))
                 .toList(),
@@ -157,7 +190,8 @@ public class V1ReleaseService {
             req.recipientType(),
             trimmedPurpose,
             List.copyOf(new LinkedHashSet<>(req.neededFields())),
-            preset.id()
+            preset.id(),
+            trimmedScopeDept
         ));
         session.setPurposeResponse(response);
         session.setState(SessionState.PURPOSE_SET);
@@ -193,9 +227,13 @@ public class V1ReleaseService {
 
         List<V1DetectionEngine.Finding> fileFindings = extractFileFindings(session.getScanResult(), sourceFile.getFileId());
         Set<String> blockingIds = new HashSet<>();
+        Set<String> outlierPiiCols = new HashSet<>();
         for (V1DetectionEngine.Finding f : fileFindings) {
             if (V1MinimizerAndVerifierEngine.isBlockingIdentifier(f)) {
                 blockingIds.add(f.column().toLowerCase(Locale.ROOT));
+            }
+            if ("outlier_pii".equals(f.label())) {
+                outlierPiiCols.add(f.column().toLowerCase(Locale.ROOT));
             }
         }
         Set<String> joinKeyCols = extractJoinKeyCols(session.getLinkResult(), sourceFile.getFileId());
@@ -203,10 +241,16 @@ public class V1ReleaseService {
         V1LinkageAndRiskEngine.TableSpec sourceSpec = new V1LinkageAndRiskEngine.TableSpec(
             sourceFile.getFileId(), sourceFile.getHeaders(), sourceFile.getRows(), sourceFile.getRowRefs()
         );
+        String scopeDept = purposeReq != null ? purposeReq.scopeDepartment() : null;
+        if (scopeDept != null && !scopeDept.isBlank()) {
+            sourceSpec = applyDepartmentScope(sourceSpec, scopeDept);
+        }
 
         V1MinimizerAndVerifierEngine.TransformedTable transformed;
         try {
-            transformed = minimizerEngine.applyPlan(sourceSpec, enginePlan, blockingIds, joinKeyCols, false);
+            transformed = minimizerEngine.applyPlan(
+                sourceSpec, enginePlan, blockingIds, joinKeyCols, outlierPiiCols, false
+            );
         } catch (V1MinimizerAndVerifierEngine.PlanValidationException ex) {
             Map<String, Object> details = new LinkedHashMap<>();
             details.put("column", ex.getColumn());
@@ -229,7 +273,7 @@ public class V1ReleaseService {
         // Re-run linkage against all OTHER original files in the session
         List<V1LinkageAndRiskEngine.TableSpec> linkageTables = new ArrayList<>();
         linkageTables.add(new V1LinkageAndRiskEngine.TableSpec(
-            exportFileId, reparsed.headers(), reparsed.rows(), sourceFile.getRowRefs()
+            exportFileId, reparsed.headers(), reparsed.rows(), transformed.rowRefs()
         ));
         for (SessionData.StoredFile other : session.getFiles().values()) {
             if (!other.getFileId().equals(sourceFile.getFileId())) {
@@ -254,7 +298,7 @@ public class V1ReleaseService {
             .toList();
 
         V1MinimizerAndVerifierEngine.Metrics afterMetricsEngine = minimizerEngine.computeMetrics(
-            new V1LinkageAndRiskEngine.TableSpec(exportFileId, reparsed.headers(), reparsed.rows(), sourceFile.getRowRefs()),
+            new V1LinkageAndRiskEngine.TableSpec(exportFileId, reparsed.headers(), reparsed.rows(), transformed.rowRefs()),
             afterScan.findings(),
             afterExportJoinCols,
             purpose.beforeMetrics().declaredSet(),
@@ -305,7 +349,7 @@ public class V1ReleaseService {
             .min()
             .orElse(0);
 
-        List<V1Dtos.TestRunItem> testsRun = List.of(
+        List<V1Dtos.TestRunItem> testsRunList = new ArrayList<>(List.of(
             new V1Dtos.TestRunItem(
                 "DETECTION_RERUN",
                 "Direct-identifier detection on the export",
@@ -330,7 +374,16 @@ public class V1ReleaseService {
                 !replayPoolBelow ? "PASS" : "FAIL",
                 "smallest pool = " + minReplayPool
             )
-        );
+        ));
+        if (scopeDept != null && !scopeDept.isBlank()) {
+            testsRunList.add(new V1Dtos.TestRunItem(
+                "DEPARTMENT_SCOPE",
+                "Department isolation scoping",
+                "PASS",
+                "Scoped export to 1 department (" + reparsed.rows().size() + " rows); other departments excluded"
+            ));
+        }
+        List<V1Dtos.TestRunItem> testsRun = List.copyOf(testsRunList);
 
         List<V1Dtos.TestNotRunItem> testsNotRun = List.of(
             new V1Dtos.TestNotRunItem("FREE_TEXT_NAMES", "Names inside free text", "No name detector in this version."),
@@ -592,6 +645,71 @@ public class V1ReleaseService {
             m.k(),
             m.replayPools().stream().map(p -> new V1Dtos.ReplayPoolEntry(p.rowRef(), p.poolSize())).toList()
         );
+    }
+
+    private V1LinkageAndRiskEngine.TableSpec applyDepartmentScope(
+        V1LinkageAndRiskEngine.TableSpec source,
+        String scopeDepartment
+    ) {
+        String deptCol = findDepartmentColumn(source.headers());
+        if (deptCol == null) {
+            throw new V1ApiException(
+                V1ErrorCode.PURPOSE_INVALID,
+                "Selected file does not have a department column for department scoping.",
+                Map.of("field", "scope_department", "reason", "SCOPE_COLUMN_MISSING")
+            );
+        }
+        int deptIdx = source.headers().indexOf(deptCol);
+        List<List<String>> filteredRows = new ArrayList<>();
+        List<String> filteredRefs = new ArrayList<>();
+        for (int i = 0; i < source.rows().size(); i++) {
+            List<String> row = source.rows().get(i);
+            String cell = (deptIdx < row.size() && row.get(deptIdx) != null) ? row.get(deptIdx).trim() : "";
+            if (cell.equalsIgnoreCase(scopeDepartment)) {
+                filteredRows.add(row);
+                filteredRefs.add(source.rowRefs().get(i));
+            }
+        }
+        if (filteredRows.isEmpty()) {
+            throw new V1ApiException(
+                V1ErrorCode.PURPOSE_INVALID,
+                "No rows match the selected department scope.",
+                Map.of("field", "scope_department", "reason", "EMPTY_DEPARTMENT_SCOPE")
+            );
+        }
+        return new V1LinkageAndRiskEngine.TableSpec(
+            source.fileId(),
+            source.headers(),
+            filteredRows,
+            filteredRefs
+        );
+    }
+
+    private String findDepartmentColumn(List<String> headers) {
+        for (String h : headers) {
+            if (h != null) {
+                String norm = h.trim().toLowerCase(Locale.ROOT);
+                if ("department".equals(norm) || "dept".equals(norm)) {
+                    return h;
+                }
+            }
+        }
+        return null;
+    }
+
+    private int countDistinctColumnValues(List<String> headers, List<List<String>> rows, String colName) {
+        int idx = headers.indexOf(colName);
+        if (idx < 0) return 0;
+        Set<String> distinct = new HashSet<>();
+        for (List<String> row : rows) {
+            if (idx < row.size() && row.get(idx) != null) {
+                String v = row.get(idx).trim();
+                if (!v.isEmpty()) {
+                    distinct.add(v.toLowerCase(Locale.ROOT));
+                }
+            }
+        }
+        return distinct.size();
     }
 
     private String generateExportId() {

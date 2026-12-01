@@ -665,12 +665,22 @@ export const api = {
     return { state: updated.state, downstream_cleared: cleared, files: all }
   },
 
-  async loadDemo(sid: string) {
+  async loadDemo(sid: string, domain: 'college' | 'hr' = 'college') {
     if (!mockMode) {
-      const names = ['admissions.csv', 'scholarships.csv', 'placements.csv']
+      const specs = domain === 'hr'
+        ? [
+            { path: 'hr/employees_master.csv', name: 'employees_master.csv' },
+            { path: 'hr/payroll_compensation.csv', name: 'payroll_compensation.csv' },
+            { path: 'hr/hr_benefits_notes.csv', name: 'hr_benefits_notes.csv' },
+          ]
+        : [
+            { path: 'admissions.csv', name: 'admissions.csv' },
+            { path: 'scholarships.csv', name: 'scholarships.csv' },
+            { path: 'placements.csv', name: 'placements.csv' },
+          ]
       const loaded = await Promise.all(
-        names.map(async (name) => {
-          const res = await fetch(`/samples/${name}`)
+        specs.map(async ({ path, name }) => {
+          const res = await fetch(`/samples/${path}`)
           if (!res.ok) throw new Error(`Missing demo dataset ${name}`)
           const blob = await res.blob()
           return new File([blob], name, { type: 'text/csv' })
@@ -911,6 +921,7 @@ export const api = {
       purpose_text: string
       needed_fields: string[]
       threshold_preset?: string
+      scope_department?: string
     },
   ) {
     if (!mockMode) {

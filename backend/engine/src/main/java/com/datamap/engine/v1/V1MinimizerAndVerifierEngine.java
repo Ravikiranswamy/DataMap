@@ -1,5 +1,8 @@
 package com.datamap.engine.v1;
 
+import com.datamap.engine.detector.AadhaarDetector;
+import com.datamap.engine.detector.EmailDetector;
+import com.datamap.engine.detector.PanDetector;
 import com.datamap.engine.enums.IdentifierType;
 import com.datamap.engine.masker.Masker;
 
@@ -14,6 +17,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.UnaryOperator;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -24,8 +29,12 @@ public class V1MinimizerAndVerifierEngine {
 
     private static final Pattern PERSONAL_PHONE = Pattern.compile("(?<!\\d)[6-9]\\d{9}(?!\\d)");
     private static final Pattern PERSONAL_EMAIL = Pattern.compile("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}");
-    private static final Pattern PERSONAL_AADHAAR = Pattern.compile("(?<!\\d)\\d{4}[\\s-]?\\d{4}[\\s-]?\\d{4}(?!\\d)");
+    private static final Pattern PERSONAL_AADHAAR = Pattern.compile("(?<!\\d)[2-9]\\d{3}(?:[\\s-]?\\d{4}){2}(?!\\d)");
     private static final Pattern PERSONAL_PAN = Pattern.compile("\\b[A-Z]{5}\\d{4}[A-Z]\\b", Pattern.CASE_INSENSITIVE);
+
+    private final AadhaarDetector aadhaarDetector = new AadhaarDetector();
+    private final PanDetector panDetector = new PanDetector();
+    private final EmailDetector emailDetector = new EmailDetector();
 
     private static final Set<String> ALLOWED_OPS = Set.of(
         "keep", "drop", "mask", "generalize_number", "generalize_date", "merge_rare"
@@ -125,22 +134,35 @@ public class V1MinimizerAndVerifierEngine {
             boolean isDirectId = isBlockingIdentifier(f);
             boolean isJoinKey = joinKeyColumnsInFile.contains(col.toLowerCase(Locale.ROOT));
             boolean isFreeText = f != null && "free_text".equals(f.label());
+            boolean isOutlierPii = f != null && "outlier_pii".equals(f.label());
             boolean hasSocialClue = f != null && f.clues().stream()
                 .anyMatch(c -> "implies_social_category".equals(c.type()));
+            boolean hasSensitiveHrClue = f != null && f.clues().stream()
+                .anyMatch(c -> "implies_sensitive_hr_attribute".equals(c.type()));
 
             if (isJoinKey) {
                 issues.add(new Issue("JOIN_KEY_PRESENT", "blocking", col, col + " links this file to other uploaded files."));
             }
             if (isFreeText) {
                 issues.add(new Issue("FREE_TEXT_IDENTIFIER", "blocking", col, "Free text contains phone numbers and/or email addresses."));
+            } else if (isOutlierPii && !isJoinKey) {
+                issues.add(new Issue(
+                    "OUTLIER_PII_DETECTED",
+                    "blocking",
+                    col,
+                    col + " contains leaked personal data in outlier row(s) — mask leaked cells to keep clean values."
+                ));
             } else if (isDirectId && !isJoinKey) {
                 issues.add(new Issue("DIRECT_IDENTIFIER_PRESENT", "blocking", col, col + " contains direct identifier values."));
             }
             if (hasSocialClue) {
                 issues.add(new Issue("IMPLIES_SOCIAL_CATEGORY", "warning", col, "The scheme name implies a social category."));
             }
+            if (hasSensitiveHrClue) {
+                issues.add(new Issue("IMPLIES_CONFIDENTIAL_HR_ATTRIBUTE", "warning", col, "Benefit plan names may reveal employee health, maternity, or protected attributes."));
+            }
 
-            if ((isDirectId || isJoinKey) && neededSet.contains(col)) {
+            if ((isDirectId || isJoinKey) && neededSet.contains(col) && !(isOutlierPii && !isJoinKey)) {
                 issues.add(new Issue(
                     "NEEDED_FIELD_FORCED_DROP",
                     "blocking",
@@ -153,10 +175,12 @@ public class V1MinimizerAndVerifierEngine {
                 plan.add(new TransformOp(col, "drop", Map.of(), "not_needed"));
             } else if (isJoinKey) {
                 plan.add(new TransformOp(col, "drop", Map.of(), "join_key"));
+            } else if (isOutlierPii) {
+                plan.add(new TransformOp(col, "mask", Map.of(), "outlier_cell_pii_mask"));
             } else if (isDirectId) {
                 plan.add(new TransformOp(col, "drop", Map.of(), "direct_identifier"));
             } else if (isNumericColumn(targetFile, col)) {
-                plan.add(new TransformOp(col, "generalize_number", Map.of("band", 20000), "default_generalization"));
+                plan.add(new TransformOp(col, "generalize_number", Map.of("band", defaultNumericBand(col)), "default_generalization"));
             } else if (isDateColumn(col)) {
                 plan.add(new TransformOp(col, "generalize_date", Map.of("to", "year"), "default_generalization"));
             } else {
@@ -222,19 +246,26 @@ public class V1MinimizerAndVerifierEngine {
             }
         }
 
-        // If still < kThreshold because of amount_inr band + scheme combination, widen numeric band
-        for (int i = 0; i < current.size(); i++) {
-            TransformOp op = current.get(i);
-            if ("generalize_number".equals(op.op())) {
-                current.set(i, new TransformOp(
-                    op.column(),
-                    "generalize_number",
-                    Map.of("band", 50000),
-                    "raise_k"
-                ));
-                if (simulateMinK(targetFile, current, declaredSet) >= kThreshold) {
-                    return current;
+        // If still < kThreshold because of numeric band + category combination, widen numeric band progressively
+        for (int candidateBand : new int[]{50000, 200000, 500000}) {
+            boolean changed = false;
+            for (int i = 0; i < current.size(); i++) {
+                TransformOp op = current.get(i);
+                if ("generalize_number".equals(op.op())) {
+                    int existingBand = ((Number) op.params().getOrDefault("band", 20000)).intValue();
+                    if (candidateBand > existingBand) {
+                        current.set(i, new TransformOp(
+                            op.column(),
+                            "generalize_number",
+                            Map.of("band", candidateBand),
+                            "raise_k"
+                        ));
+                        changed = true;
+                    }
                 }
+            }
+            if (changed && simulateMinK(targetFile, current, declaredSet) >= kThreshold) {
+                return current;
             }
         }
 
@@ -279,6 +310,25 @@ public class V1MinimizerAndVerifierEngine {
         Set<String> joinKeyCols,
         boolean skipValidation
     ) {
+        return applyPlan(source, suppliedPlan, blockingIdentifierCols, joinKeyCols, Set.of(), skipValidation);
+    }
+
+    public TransformedTable applyPlan(
+        V1LinkageAndRiskEngine.TableSpec source,
+        List<TransformOp> suppliedPlan,
+        Set<String> blockingIdentifierCols,
+        Set<String> joinKeyCols,
+        Set<String> outlierPiiCols,
+        boolean skipValidation
+    ) {
+        Set<String> normalizedOutlierCols = new HashSet<>();
+        if (outlierPiiCols != null) {
+            for (String col : outlierPiiCols) {
+                if (col != null) {
+                    normalizedOutlierCols.add(col.toLowerCase(Locale.ROOT));
+                }
+            }
+        }
         Map<String, Integer> sourceIdxMap = new LinkedHashMap<>();
         for (int i = 0; i < source.headers().size(); i++) {
             sourceIdxMap.put(source.headers().get(i), i);
@@ -354,7 +404,8 @@ public class V1MinimizerAndVerifierEngine {
             for (TransformOp op : normalizedPlan) {
                 int cIdx = sourceIdxMap.get(op.column());
                 String raw = (cIdx < row.size() && row.get(cIdx) != null) ? row.get(cIdx) : "";
-                String val = applyOpToCell(raw, op, rareValuesByCol, rareLabelByCol);
+                boolean isOutlierCol = normalizedOutlierCols.contains(op.column().toLowerCase(Locale.ROOT));
+                String val = applyOpToCell(raw, op, rareValuesByCol, rareLabelByCol, isOutlierCol);
                 outRow.add(val);
             }
             outRows.add(outRow);
@@ -458,11 +509,12 @@ public class V1MinimizerAndVerifierEngine {
         String raw,
         TransformOp op,
         Map<String, Set<String>> rareValuesByCol,
-        Map<String, String> rareLabelByCol
+        Map<String, String> rareLabelByCol,
+        boolean preserveNonPiiOnMask
     ) {
         return switch (op.op()) {
             case "keep" -> raw;
-            case "mask" -> Masker.mask(raw.trim(), IdentifierType.PHONE);
+            case "mask" -> maskCellValue(raw, preserveNonPiiOnMask);
             case "generalize_number" -> {
                 String trimmed = raw.trim();
                 if (trimmed.isEmpty()) yield "";
@@ -491,6 +543,72 @@ public class V1MinimizerAndVerifierEngine {
             }
             default -> raw;
         };
+    }
+
+    private String maskCellValue(String raw, boolean preserveNonPii) {
+        if (raw == null) {
+            return "";
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) {
+            return "";
+        }
+        if (preserveNonPii) {
+            return redactEmbeddedPii(raw);
+        }
+        if (aadhaarDetector.isChecksumValid(trimmed)) {
+            return Masker.maskAadhaar(trimmed);
+        }
+        String upper = trimmed.toUpperCase(Locale.ROOT);
+        if (panDetector.matchesFormat(upper)) {
+            return Masker.maskPan(upper);
+        }
+        if (emailDetector.matchesFormat(trimmed)) {
+            return Masker.maskEmail(trimmed);
+        }
+        if (PERSONAL_PHONE.matcher(trimmed).matches()) {
+            return Masker.maskPhone(trimmed);
+        }
+        return Masker.maskGeneric(trimmed);
+    }
+
+    private String redactEmbeddedPii(String raw) {
+        String current = replaceMatches(
+            raw,
+            PERSONAL_AADHAAR,
+            match -> aadhaarDetector.isChecksumValid(match) ? Masker.maskAadhaar(match) : match
+        );
+        current = replaceMatches(
+            current,
+            PERSONAL_PAN,
+            match -> {
+                String upper = match.toUpperCase(Locale.ROOT);
+                return panDetector.matchesFormat(upper) ? Masker.maskPan(upper) : match;
+            }
+        );
+        current = replaceMatches(
+            current,
+            PERSONAL_EMAIL,
+            match -> emailDetector.matchesFormat(match) ? Masker.maskEmail(match) : match
+        );
+        return replaceMatches(current, PERSONAL_PHONE, Masker::maskPhone);
+    }
+
+    private static String replaceMatches(String input, Pattern pattern, UnaryOperator<String> replacer) {
+        Matcher matcher = pattern.matcher(input);
+        StringBuilder sb = null;
+        while (matcher.find()) {
+            if (sb == null) {
+                sb = new StringBuilder();
+            }
+            String replacement = replacer.apply(matcher.group());
+            matcher.appendReplacement(sb, Matcher.quoteReplacement(replacement));
+        }
+        if (sb == null) {
+            return input;
+        }
+        matcher.appendTail(sb);
+        return sb.toString();
     }
 
     private GroupStats computeGroupStats(List<String> headers, List<List<String>> rows, List<String> cols) {
@@ -561,6 +679,20 @@ public class V1MinimizerAndVerifierEngine {
     private boolean isDateColumn(String col) {
         String l = col.toLowerCase(Locale.ROOT);
         return l.contains("date") || l.equals("dob");
+    }
+
+    private int defaultNumericBand(String col) {
+        String l = col == null ? "" : col.toLowerCase(Locale.ROOT);
+        if (l.contains("salary") || l.contains("ctc")) {
+            return 200000;
+        }
+        if (l.equals("age") || l.equals("tenure_years")) {
+            return 10;
+        }
+        if (l.equals("join_year")) {
+            return 5;
+        }
+        return 20000;
     }
 
     private String safe(String v) {
