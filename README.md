@@ -82,3 +82,45 @@ Or with PostgreSQL configured via environment variables:
 - `DATAMAP_PRIVACY_SHOW_QUASI_IDENTIFIER_VALUES` (default `true`; maps via `datamap.privacy.show-quasi-identifier-values`)
 
 OpenAPI / Swagger UI: `http://localhost:8080/swagger-ui.html` (and `/v3/api-docs`). See [docs/API_CONTRACT_V1.md](docs/API_CONTRACT_V1.md) and [docs/openapi.yaml](docs/openapi.yaml) for the complete `/api/v1/**` contract.
+
+### Run Frontend (Next.js 16)
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+Set `NEXT_PUBLIC_USE_MOCK_API=true` in `frontend/.env.local` to run in browser mock mode without a backend.
+
+---
+
+## 4. Optional Google Gemini AI Intelligence Layer
+
+DataMap includes an **optional, consent-gated Gemini AI layer** inside `backend/api` (`com.datamap.v1.ai` + `V1AiController`) that complements the deterministic Java engines without replacing or altering them:
+
+- **Feature A — Semantic Column Detection:** Interprets sanitized column headers (e.g., `citizen_reference`, `beneficiary_ref`, `emergency_contact`) and flags unverified `AI_SUGGESTION` candidates alongside deterministic findings.
+- **Feature B — Privacy Explanations:** Translates deterministic scan findings, cross-file linkage, `k`-anonymity metrics, small equivalence groups, and Replay funnel narrowing into plain language using exact engine numbers.
+- **Feature C — Advisory Recommendations:** Suggests column-level transforms mapped strictly to existing engine operations (`keep`, `drop`, `mask`, `generalize_number`, `generalize_date`, `merge_rare`) with privacy-improvement and utility-tradeoff notes. Recommendations are never auto-applied.
+
+### Privacy & Security Controls for AI
+- **Pure Engine Untouched:** `backend/engine` remains 100% pure Java with zero AI or HTTP dependencies.
+- **Strict Metadata-Only Egress (`AiMetadataSanitizer`):** Sends only sanitized column labels (length-capped and scrubbed of embedded emails/phones/PAN/Aadhaar/USN/control chars), coarse data-type/null/uniqueness buckets, deterministic status codes, aggregated linkage/`k` metrics, and recipient enum presets.
+- **Never Sent to Gemini:** Complete CSV/XLSX files, raw rows or cell values, Aadhaar/PAN/phone/email/USN values, masked samples, small-group values, row-level replay values, raw filenames, raw purpose text, session IDs, or API keys.
+- **Disabled by Default & Explicit Consent:** AI is disabled unless `DATAMAP_AI_ENABLED=true` and `GEMINI_API_KEY` is provided on the backend. The frontend displays a consent dialog explaining external metadata processing before any request is sent.
+- **Stateless & Validated:** Requests use the Gemini Interactions API (`POST /v1beta/interactions` by default, configurable via `GEMINI_API_VERSION`) with `store=false` and strict JSON-schema structured output validated in Java (`AiResponseValidator`). Cached AI results live only in `SessionStore` RAM and are invalidated on file changes and cleared on session expiry/deletion.
+- **Resilient & Free-Tier Safe:** Enforces timeouts, request/response byte caps, transient 5xx retries, and per-session request quotas. Any Gemini outage or rate limit (`429`) surfaces a non-blocking banner while all deterministic scanning, linking, minimization, and release receipts continue working normally.
+
+### AI Configuration (Backend Only — Never `NEXT_PUBLIC_*`)
+See [.env.example](.env.example):
+- `DATAMAP_AI_ENABLED` (default `false`)
+- `GEMINI_API_KEY` (default empty; keep secret on backend)
+- `GEMINI_MODEL` (default `gemini-4-hydrogen`)
+- `DATAMAP_AI_STORE` (default `false`)
+- `DATAMAP_AI_TIMEOUT_MS` (default `25000`), `DATAMAP_AI_MAX_RETRIES` (default `1`)
+- `DATAMAP_AI_MAX_REQUEST_BYTES` (`32768`), `DATAMAP_AI_MAX_RESPONSE_BYTES` (`131072`), `DATAMAP_AI_MAX_REQUESTS_PER_SESSION` (`20`)
+
+### AI Endpoints & Testing
+- `GET /api/v1/ai/status` — AI availability, model, and shared/never-shared metadata policy
+- `GET /api/v1/sessions/{sid}/ai` — Cached in-memory AI insights for the session
+- `POST /api/v1/sessions/{sid}/ai/analyze` — On-demand consent-gated analysis (`SCAN`, `LINK_RISK`, `PURPOSE_RECOMMENDATIONS`)
+- All AI unit, privacy-canary, and integration tests run with mocked `GeminiClient` / local `HttpServer` stubs — no live Gemini API key is required to run `cd backend && .\mvnw.cmd test` or `cd frontend && node --experimental-strip-types --test lib/datamap-api.test.mjs`.
+- *Note: AI insights are advisory estimates based on sanitized metadata and are not proof of anonymity.*

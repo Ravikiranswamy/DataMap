@@ -37,6 +37,18 @@
 | 24 | `GET` | `/api/v1/sessions/{sid}/exports/{eid}/preview` | `APPLIED` | — | Preview protected export rows (`?limit=1..20`) |
 | 25 | `GET` | `/api/v1/receipts/{release_id}` | — | — | Retrieve persisted receipt after session deletion/expiry (`?format=json` or `html`) |
 
+### Optional Gemini AI Intelligence Endpoints (Additive)
+
+AI endpoints are disabled by default (`DATAMAP_AI_ENABLED=false`), require explicit user consent (`consent_granted: true`), operate strictly on sanitized metadata snapshots (never raw files or cell values), and never alter deterministic scan, linkage, k-anonymity, or release verdicts.
+
+| # | Method | Path | State Required | Next State | Purpose |
+|---|---|---|---|---|---|
+| 26 | `GET` | `/api/v1/ai/status` | — | — | Report AI availability, configured model, stateless `store=false` flag, and shared/never-shared metadata lists |
+| 27 | `GET` | `/api/v1/sessions/{sid}/ai` | any | — | Read cached in-memory AI insights & consent status for the active session |
+| 28 | `POST` | `/api/v1/sessions/{sid}/ai/analyze` | `SCANNED` / `LINKED` | unchanged | Run consent-gated Gemini analysis (`SCAN`, `LINK_RISK`, or `PURPOSE_RECOMMENDATIONS`) on sanitized metadata |
+
+Additional AI error codes (returned in the same `V1ErrorEnvelope`): `AI_DISABLED` (503), `AI_CONSENT_REQUIRED` (428), `AI_AUTH_FAILED` (502), `AI_MODEL_NOT_FOUND` (502), `AI_PROVIDER_INVALID_REQUEST` (502), `AI_PROVIDER_UNAVAILABLE` (503), `AI_RATE_LIMITED` (429), `AI_INVALID_RESPONSE` (502), `AI_REQUEST_TOO_LARGE` (413), `AI_ANALYSIS_FAILED` (502).
+
 ---
 
 ## Error Envelope (Section 8)

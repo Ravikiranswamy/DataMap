@@ -262,6 +262,113 @@ export interface PreviewResponse {
   rows: { row_ref: string; cells: (string | null)[] }[]
 }
 
+export type AiScope = 'SCAN' | 'LINK_RISK' | 'PURPOSE_RECOMMENDATIONS'
+
+export interface AiStatusResponse {
+  enabled: boolean
+  configured: boolean
+  provider: string
+  model: string
+  store_disabled: boolean
+  max_requests_per_session: number
+  metadata_shared: string[]
+  metadata_never_shared: string[]
+  consent_notice: string
+}
+
+export interface AiAnalyzeRequest {
+  scope: AiScope
+  consent_granted?: boolean
+  file_id?: string
+  recipient_type?: string
+  needed_fields?: string[]
+  threshold_preset?: string
+  replay?: {
+    target: { file_id: string; row_ref: string }
+    facts: string[]
+  }
+}
+
+export interface SemanticColumnSuggestion {
+  file_id: string
+  column_ref: string
+  column: string
+  suggested_category:
+    | 'POSSIBLE_PERSONAL_IDENTIFIER'
+    | 'POSSIBLE_QUASI_IDENTIFIER'
+    | 'POSSIBLE_SENSITIVE_ATTRIBUTE'
+    | 'POSSIBLE_LINKING_KEY'
+    | 'LIKELY_NON_SENSITIVE'
+  confidence: 'HIGH' | 'MEDIUM' | 'LOW'
+  reason: string
+  recommended_action: 'REVIEW' | 'MASK' | 'GENERALIZE' | 'DROP' | 'KEEP'
+  source: 'AI_SUGGESTION'
+  verified: false
+  deterministic_status: string
+}
+
+export interface AiColumnExplanation {
+  file_id: string
+  column_ref: string
+  column: string
+  explanation: string
+}
+
+export interface AiScanInsights {
+  summary: string
+  semantic_suggestions: SemanticColumnSuggestion[]
+  column_explanations: AiColumnExplanation[]
+  combination_risks: string[]
+}
+
+export interface AiLinkRiskInsights {
+  linkage_summary: string
+  k_anonymity_explanation: string
+  small_groups_and_unique_rows_explanation: string
+  replay_explanation: string | null
+}
+
+export interface AiTransformRecommendation {
+  file_id: string
+  column_ref: string
+  column: string
+  recommended_transform: TransformOp
+  suggested_params: Record<string, string | number>
+  priority: 'HIGH' | 'MEDIUM' | 'LOW'
+  reason: string
+  privacy_improvement: string
+  utility_tradeoff: string
+  advisory_only: true
+}
+
+export interface AiPurposeInsights {
+  summary: string
+  recommendations: AiTransformRecommendation[]
+}
+
+export interface AiAnalysisResponse {
+  session_id: string
+  scope: AiScope
+  generated_at: string
+  model: string
+  cached: boolean
+  consent_granted: boolean
+  disclaimer: string
+  scan_insights: AiScanInsights | null
+  link_risk_insights: AiLinkRiskInsights | null
+  purpose_insights: AiPurposeInsights | null
+}
+
+export interface AiSessionInsightsResponse {
+  session_id: string
+  consent_granted: boolean
+  requests_used: number
+  requests_remaining: number
+  scan: AiAnalysisResponse | null
+  link_risk: AiAnalysisResponse | null
+  purpose_recommendations: AiAnalysisResponse | null
+}
+
 const configuredApiBaseUrl = process.env.NEXT_PUBLIC_API_BASE_URL?.trim().replace(/\/$/, '') || ''
 const mockMode = process.env.NEXT_PUBLIC_USE_MOCK_API === 'true'
 // When NEXT_PUBLIC_API_BASE_URL is unset, Next.js rewrites forward /api/v1/* cleanly to BACKEND_ORIGIN.
@@ -274,6 +381,8 @@ const links = new Map<string, LinkResult>()
 const purposes = new Map<string, PurposeResult>()
 const exportsBySession = new Map<string, ExportResult[]>()
 const receipts = new Map<string, Receipt>()
+const aiConsent = new Map<string, boolean>()
+const aiCache = new Map<string, { scan: AiAnalysisResponse | null; link_risk: AiAnalysisResponse | null; purpose_recommendations: AiAnalysisResponse | null }>()
 let lastPurposeInput: {
   recipient_type: string
   purpose_text: string
@@ -610,6 +719,8 @@ export const api = {
     links.delete(sid)
     purposes.delete(sid)
     exportsBySession.delete(sid)
+    aiConsent.delete(sid)
+    aiCache.delete(sid)
   },
 
   async upload(sid: string, files: File[]) {
@@ -662,6 +773,7 @@ export const api = {
     links.delete(sid)
     purposes.delete(sid)
     exportsBySession.delete(sid)
+    aiCache.delete(sid)
     return { state: updated.state, downstream_cleared: cleared, files: all }
   },
 
@@ -732,6 +844,7 @@ export const api = {
     links.delete(sid)
     purposes.delete(sid)
     exportsBySession.delete(sid)
+    aiCache.delete(sid)
     updateSession(sid, {
       files: remaining,
       state: nextState,
@@ -1150,5 +1263,227 @@ export const api = {
       ],
       rows: [{ row_ref: 'r_0', cells: ['ME', '20000-39999'] }],
     } as PreviewResponse
+  },
+
+  async getAiStatus(): Promise<AiStatusResponse> {
+    if (!mockMode) return real<AiStatusResponse>('/ai/status')
+    await delay()
+    return {
+      enabled: true,
+      configured: true,
+      provider: 'google_gemini',
+      model: 'mock-gemini-4-hydrogen',
+      store_disabled: true,
+      max_requests_per_session: 20,
+      metadata_shared: [
+        'sanitized_column_labels',
+        'coarse_data_types_and_bucketed_ratios',
+        'deterministic_detection_categories_and_confidence',
+        'aggregated_linkage_and_k_anonymity_metrics',
+        'recipient_type_enum_and_allowed_transforms',
+      ],
+      metadata_never_shared: [
+        'complete_files',
+        'raw_spreadsheet_rows_or_cell_values',
+        'aadhaar_pan_phone_email_usn_values',
+        'masked_samples_and_small_group_values',
+        'row_level_replay_values',
+        'raw_filenames_and_raw_purpose_text',
+        'session_ids_and_api_keys',
+      ],
+      consent_notice:
+        'This optional feature sends only sanitized column labels, coarse column distributions, and aggregated deterministic findings to Google Gemini. Complete files, raw spreadsheet rows, cell values, identifiers, and release receipts are never shared.',
+    }
+  },
+
+  async getSessionAi(sid: string): Promise<AiSessionInsightsResponse> {
+    if (!mockMode) return real<AiSessionInsightsResponse>(pathFor(sid, '/ai'))
+    await delay()
+    ensureSession(sid)
+    const entry = aiCache.get(sid) || { scan: null, link_risk: null, purpose_recommendations: null }
+    const used = [entry.scan, entry.link_risk, entry.purpose_recommendations].filter(Boolean).length
+    return {
+      session_id: sid,
+      consent_granted: Boolean(aiConsent.get(sid)),
+      requests_used: used,
+      requests_remaining: Math.max(0, 20 - used),
+      scan: entry.scan,
+      link_risk: entry.link_risk,
+      purpose_recommendations: entry.purpose_recommendations,
+    }
+  },
+
+  async analyzeWithAi(sid: string, req: AiAnalyzeRequest): Promise<AiAnalysisResponse> {
+    if (!mockMode) {
+      return real<AiAnalysisResponse>(pathFor(sid, '/ai/analyze'), {
+        method: 'POST',
+        body: JSON.stringify(req),
+      })
+    }
+    await delay()
+    const s = ensureSession(sid)
+    if (req.consent_granted) {
+      aiConsent.set(sid, true)
+    }
+    if (!aiConsent.get(sid)) {
+      error('AI_CONSENT_REQUIRED', 'Explicit user consent is required before sending sanitized metadata to Google Gemini.', 428)
+    }
+    const existing = aiCache.get(sid) || { scan: null, link_risk: null, purpose_recommendations: null }
+    const disclaimer =
+      'AI-generated insights and recommendations are advisory only and based strictly on sanitized metadata. Deterministic DataMap checks remain authoritative.'
+
+    if (req.scope === 'SCAN') {
+      const scanRes = scans.get(sid)
+      if (!scanRes) error('STATE_CONFLICT', 'Run the scan before analyzing scan findings with AI.')
+      const semanticSuggestions: SemanticColumnSuggestion[] = scanRes.findings
+        .filter((f) => !f.flagged)
+        .slice(0, 4)
+        .map((f, idx) => ({
+          file_id: f.file_id,
+          column_ref: `${f.file_id}:c_${f.ordinal}`,
+          column: f.column,
+          suggested_category:
+            f.column.toLowerCase().includes('name') || f.column.toLowerCase().includes('ref') || f.column.toLowerCase().includes('contact')
+              ? 'POSSIBLE_PERSONAL_IDENTIFIER'
+              : 'POSSIBLE_QUASI_IDENTIFIER',
+          confidence: idx === 0 ? 'MEDIUM' : 'LOW',
+          reason: `Column label "${f.column}" may carry identifying or quasi-identifying attributes when combined with other fields.`,
+          recommended_action: 'REVIEW',
+          source: 'AI_SUGGESTION',
+          verified: false,
+          deterministic_status: f.reasons.some((r) => r.includes('checksum')) ? 'CLEARED_BY_RULES' : 'UNFLAGGED',
+        }))
+      const colExplanations: AiColumnExplanation[] = scanRes.findings
+        .filter((f) => f.flagged)
+        .slice(0, 4)
+        .map((f) => ({
+          file_id: f.file_id,
+          column_ref: `${f.file_id}:c_${f.ordinal}`,
+          column: f.column,
+          explanation: `Flagged deterministically as ${f.label} (${f.confidence || 'unknown'} confidence) and should be dropped or masked before release.`,
+        }))
+      const res: AiAnalysisResponse = {
+        session_id: sid,
+        scope: 'SCAN',
+        generated_at: nowIso(),
+        model: 'mock-gemini-4-hydrogen',
+        cached: false,
+        consent_granted: true,
+        disclaimer,
+        scan_insights: {
+          summary: `Reviewed ${scanRes.summary.columns_scanned} sanitized column profiles: ${scanRes.summary.identifier_columns} were deterministically flagged, and ${semanticSuggestions.length} unflagged columns merit manual review.`,
+          semantic_suggestions: semanticSuggestions,
+          column_explanations: colExplanations,
+          combination_risks: [
+            'Combining demographic quasi-identifiers (such as department, batch, gender, and category) can single out individuals even after direct IDs are removed.',
+          ],
+        },
+        link_risk_insights: null,
+        purpose_insights: null,
+      }
+      existing.scan = res
+      aiCache.set(sid, existing)
+      return res
+    }
+
+    if (req.scope === 'LINK_RISK') {
+      const linkRes = links.get(sid)
+      if (!linkRes) error('STATE_CONFLICT', 'Run link analysis before explaining linkage and risk.')
+      const minK = Math.min(...linkRes.risk.results.map((r) => r.k))
+      const totalUnique = linkRes.risk.results.reduce((acc, r) => acc + r.unique_rows, 0)
+      const res: AiAnalysisResponse = {
+        session_id: sid,
+        scope: 'LINK_RISK',
+        generated_at: nowIso(),
+        model: 'mock-gemini-4-hydrogen',
+        cached: false,
+        consent_granted: true,
+        disclaimer,
+        scan_insights: null,
+        link_risk_insights: {
+          linkage_summary:
+            linkRes.join_keys.length > 0
+              ? `The deterministic engine discovered ${linkRes.join_keys.length} cross-file join key(s) linking datasets around base file ${linkRes.base_file_id}. Even if direct identifiers are dropped from one file, retained join keys allow records to be re-linked.`
+              : 'No cross-file join keys were found (single-file session); risk is assessed strictly on quasi-identifiers within this file.',
+          k_anonymity_explanation: `The lowest observed deterministic k-anonymity is k = ${minK}. A group size of k means each record shares its quasi-identifier combination with at least k - 1 other records; low k values indicate higher uniqueness.`,
+          small_groups_and_unique_rows_explanation: `Across analyzed scopes, ${totalUnique} unique row(s) (k = 1) were detected. Small equivalence classes are vulnerable to singling out when an external observer knows those attributes.`,
+          replay_explanation: req.replay
+            ? `Revealing ${req.replay.facts.length} quasi-identifier fact(s) sequentially narrows the candidate pool down to the deterministic replay final pool size, illustrating how non-ID attributes combine to isolate a record.`
+            : null,
+        },
+        purpose_insights: null,
+      }
+      existing.link_risk = res
+      aiCache.set(sid, existing)
+      return res
+    }
+
+    const fileId = req.file_id || s.files[0]?.file_id || 'f1'
+    const file = s.files.find((f) => f.file_id === fileId) || s.files[0]
+    const recs: AiTransformRecommendation[] = (file?.columns || []).slice(0, 6).map((c) => {
+      const name = c.name.toLowerCase()
+      const isDirectOrKey = ['usn', 'pan_no', 'mobile', 'aadhaar_no', 'contact_no', 'email'].includes(name)
+      const op: TransformOp = isDirectOrKey
+        ? 'drop'
+        : name.includes('amount')
+          ? 'generalize_number'
+          : name.includes('date') || name === 'dob'
+            ? 'generalize_date'
+            : name === 'department' || name === 'category'
+              ? 'merge_rare'
+              : 'keep'
+      const params: Record<string, string | number> =
+        op === 'generalize_number'
+          ? { band: 20000 }
+          : op === 'generalize_date'
+            ? { to: 'year' }
+            : op === 'merge_rare'
+              ? { min_count: 5, label: 'Other' }
+              : {}
+      return {
+        file_id: fileId,
+        column_ref: `${fileId}:c_${c.ordinal}`,
+        column: c.name,
+        recommended_transform: op,
+        suggested_params: params,
+        priority: isDirectOrKey ? 'HIGH' : op === 'keep' ? 'LOW' : 'MEDIUM',
+        reason: isDirectOrKey
+          ? 'Confirmed identifier or cross-file join key must not be released unmasked.'
+          : op === 'keep'
+            ? 'Low-risk attribute aligned with the declared recipient purpose.'
+            : 'Quasi-identifier can create small equivalence groups when combined with other fields.',
+        privacy_improvement:
+          op === 'drop'
+            ? 'Eliminates direct identification and cross-file linkage exposure.'
+            : op === 'keep'
+              ? 'Preserves full detail where risk is already minimal.'
+              : 'Increases equivalence-class sizes (k) and reduces unique records.',
+        utility_tradeoff:
+          op === 'drop'
+            ? 'Removes column from downstream analysis.'
+            : op === 'keep'
+              ? 'No analytical utility lost.'
+              : 'Reduces fine-grained precision in exchange for stronger group privacy.',
+        advisory_only: true,
+      }
+    })
+    const res: AiAnalysisResponse = {
+      session_id: sid,
+      scope: 'PURPOSE_RECOMMENDATIONS',
+      generated_at: nowIso(),
+      model: 'mock-gemini-4-hydrogen',
+      cached: false,
+      consent_granted: true,
+      disclaimer,
+      scan_insights: null,
+      link_risk_insights: null,
+      purpose_insights: {
+        summary: `Advisory recommendations prepared for recipient "${req.recipient_type || 'external_research'}" using deterministic minimization operations. Review and adjust before running Purpose Lock.`,
+        recommendations: recs,
+      },
+    }
+    existing.purpose_recommendations = res
+    aiCache.set(sid, existing)
+    return res
   },
 }

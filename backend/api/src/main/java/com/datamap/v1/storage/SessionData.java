@@ -1,5 +1,6 @@
 package com.datamap.v1.storage;
 
+import com.datamap.v1.ai.V1AiDtos;
 import com.datamap.v1.dto.V1Dtos;
 
 import java.time.Instant;
@@ -147,6 +148,9 @@ public class SessionData {
     private V1Dtos.PurposeRequest purposeRequest;
     private V1Dtos.PurposeResponse purposeResponse;
     private final Map<String, StoredExport> exports = new LinkedHashMap<>();
+    private boolean aiConsentGranted = false;
+    private int aiRequestCount = 0;
+    private final Map<String, V1AiDtos.AiAnalysisResponse> aiCache = new LinkedHashMap<>();
 
     public SessionData(String sessionId, Instant createdAt, Instant expiresAt) {
         this.sessionId = sessionId;
@@ -176,6 +180,11 @@ public class SessionData {
     public V1Dtos.PurposeResponse getPurposeResponse() { return purposeResponse; }
     public void setPurposeResponse(V1Dtos.PurposeResponse purposeResponse) { this.purposeResponse = purposeResponse; }
     public Map<String, StoredExport> getExports() { return exports; }
+    public boolean isAiConsentGranted() { return aiConsentGranted; }
+    public void setAiConsentGranted(boolean aiConsentGranted) { this.aiConsentGranted = aiConsentGranted; }
+    public int getAiRequestCount() { return aiRequestCount; }
+    public void incrementAiRequestCount() { this.aiRequestCount++; }
+    public Map<String, V1AiDtos.AiAnalysisResponse> getAiCache() { return aiCache; }
 
     public void clearDownstream() {
         this.scanResult = null;
@@ -186,6 +195,7 @@ public class SessionData {
             exp.purge();
         }
         this.exports.clear();
+        this.aiCache.clear();
     }
 
     public NextStep computeNextStep() {
@@ -209,5 +219,8 @@ public class SessionData {
         }
         files.clear();
         clearDownstream();
+        this.aiConsentGranted = false;
+        this.aiRequestCount = 0;
+        this.aiCache.clear();
     }
 }
