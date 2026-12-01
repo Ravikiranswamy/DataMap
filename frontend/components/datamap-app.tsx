@@ -106,6 +106,11 @@ export default function DataMapApp() {
   const [expires, setExpires] = useState(Date.now() + 30 * 60_000)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [showHelp, setShowHelp] = useState(false)
+  const [showVerifyReceipt, setShowVerifyReceipt] = useState(false)
+  const [lookupReceiptId, setLookupReceiptId] = useState('')
+  const [lookedUpReceipt, setLookedUpReceipt] = useState<Receipt | null>(null)
+  const [lookupError, setLookupError] = useState('')
+  const [lookupBusy, setLookupBusy] = useState(false)
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState('All findings')
   const [selectedFinding, setSelectedFinding] = useState<Finding | null>(null)
@@ -492,10 +497,30 @@ export default function DataMapApp() {
     const r = await run(() => api.createExport(sid, edited ? transforms : undefined))
     if (r) {
       setExp(r)
+      setLookupReceiptId(r.export_id)
       const rec = (await run(() => api.getReceipt(sid, r.export_id, 'json') as Promise<Receipt>)) || null
       if (rec) setReceipt(rec)
       setStage(4)
       updateExpiry()
+    }
+  }
+
+  const verifyPersistedReceiptNow = async () => {
+    const id = lookupReceiptId.trim()
+    if (!id) {
+      setLookupError('Enter a release_id (for example x_a1b2c3d4).')
+      return
+    }
+    setLookupBusy(true)
+    setLookupError('')
+    setLookedUpReceipt(null)
+    try {
+      const found = await api.getPersistedReceipt(id)
+      setLookedUpReceipt(found)
+    } catch (e) {
+      setLookupError((e as Error).message || 'Persisted receipt not found.')
+    } finally {
+      setLookupBusy(false)
     }
   }
 
@@ -655,6 +680,18 @@ export default function DataMapApp() {
             <Clock3 size={14} />
             {formatTime}
           </span>
+          <button
+            className="button button-secondary small"
+            aria-label="Verify persisted receipt"
+            onClick={() => {
+              setLookupError('')
+              setLookedUpReceipt(null)
+              setShowVerifyReceipt(true)
+            }}
+          >
+            <BadgeCheck size={14} />
+            <span>Verify receipt</span>
+          </button>
           <button className="icon-button" aria-label="Help" onClick={() => setShowHelp(!showHelp)}>
             <CircleHelp size={18} />
           </button>
@@ -1213,6 +1250,74 @@ export default function DataMapApp() {
                 Delete my data
               </button>
             </div>
+          </section>
+        </div>
+      )}
+
+      {showVerifyReceipt && (
+        <div className="modal-backdrop" onClick={() => setShowVerifyReceipt(false)}>
+          <section
+            className="confirm-modal"
+            style={{ maxWidth: 560, textAlign: 'left' }}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="verify-receipt-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="drawer-top">
+              <span className="modal-icon" style={{ background: '#e7f5ef', color: '#0f766e' }}>
+                <BadgeCheck size={19} />
+              </span>
+              <button className="icon-button" onClick={() => setShowVerifyReceipt(false)} aria-label="Close verify receipt dialog">
+                <X size={18} />
+              </button>
+            </div>
+            <h2 id="verify-receipt-title">Verify persisted release receipt</h2>
+            <p>
+              Look up a metadata-only release receipt directly from PostgreSQL — even after your session and uploaded files have been deleted from memory.
+            </p>
+            <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
+              <input
+                aria-label="Release ID"
+                value={lookupReceiptId}
+                onChange={(e) => setLookupReceiptId(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void verifyPersistedReceiptNow()
+                }}
+                placeholder="Enter release_id (e.g. x_a1b2c3d4)"
+                style={{ flex: 1, padding: '8px 10px', borderRadius: 8, border: '1px solid #d4d8dd' }}
+              />
+              <button className="button button-primary" onClick={verifyPersistedReceiptNow} disabled={lookupBusy}>
+                {lookupBusy ? <LoaderCircle className="spin" size={14} /> : <Database size={14} />}
+                Check PostgreSQL
+              </button>
+            </div>
+            {lookupError && (
+              <div className="error-banner" role="alert" style={{ marginTop: 12, marginBottom: 0 }}>
+                <AlertTriangle size={15} />
+                <span>{lookupError}</span>
+              </div>
+            )}
+            {lookedUpReceipt && (
+              <div style={{ marginTop: 14, padding: 12, borderRadius: 10, border: '1px solid #d7e3df', background: '#f7faf9', fontSize: 13 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                  <strong>{lookedUpReceipt.release_id}</strong>
+                  <span className={cx('tag', lookedUpReceipt.verdict === 'PASSED_TESTED_SCENARIOS' ? 'tag-pass' : 'tag-warn')}>
+                    {lookedUpReceipt.verdict}
+                  </span>
+                </div>
+                <div style={{ display: 'grid', gap: 4 }}>
+                  <div><strong>Exported file:</strong> {lookedUpReceipt.export.filename} ({lookedUpReceipt.export.row_count} rows)</div>
+                  <div><strong>Source file:</strong> {lookedUpReceipt.source.name}</div>
+                  <div><strong>Created:</strong> {lookedUpReceipt.created_at}</div>
+                  <div style={{ wordBreak: 'break-all' }}><strong>Output SHA-256:</strong> <code>{lookedUpReceipt.export.sha256}</code></div>
+                  <div>
+                    <strong>Checks:</strong>{' '}
+                    {lookedUpReceipt.tests_run.map((t) => `${t.id}: ${t.result}`).join(' · ')}
+                  </div>
+                </div>
+              </div>
+            )}
           </section>
         </div>
       )}
