@@ -1,6 +1,6 @@
 'use client'
 
-import { AlertTriangle, CheckCircle2, Info, LoaderCircle, LockKeyhole, Shield, Sparkles, X } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, LoaderCircle, LockKeyhole, Shield, Sparkles, X } from 'lucide-react'
 import type {
   AiAnalysisResponse,
   AiStatusResponse,
@@ -45,9 +45,9 @@ export function AiConsentModal({
         </div>
         <h2 id="ai-consent-title">External AI metadata consent</h2>
         <p>
-          This optional feature sends <strong>only sanitized metadata and aggregated findings</strong> to{' '}
-          <strong>Google Gemini</strong> ({aiStatus?.model || 'configured model'}). Complete files, raw spreadsheet rows,
-          cell values, personal identifiers, and release receipts are <strong>never sent</strong>.
+          This optional assistant reads <strong>only sanitized column names and summary counts</strong> using{' '}
+          <strong>Google Gemini</strong> ({aiStatus?.model || 'configured model'}). Your files, raw spreadsheet rows,
+          cell values, personal identifiers, and release receipts <strong>never leave your server</strong>, and core DataMap checks always stay in final control.
         </p>
         <div className="ai-consent-lists">
           <div className="ai-consent-box">
@@ -76,13 +76,6 @@ export function AiConsentModal({
               ))}
             </ul>
           </div>
-        </div>
-        <div className="warning-inline" style={{ marginTop: 12 }}>
-          <Info size={15} />
-          <span>
-            Requests are processed externally by Google. Provider retention and data-use policies may vary depending on
-            the Gemini API tier. Deterministic DataMap checks remain authoritative.
-          </span>
         </div>
         <div className="modal-actions">
           <button className="button button-secondary" onClick={onCancel} disabled={busy}>
